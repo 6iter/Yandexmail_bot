@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import re
 
@@ -20,7 +21,8 @@ from crypto import encrypt, decrypt
 from database import upsert_user, deactivate_user, delete_user, get_user
 from worker import start_worker, stop_worker, get_active_workers
 from imap_utils import (
-    fetch_recent, fetch_unread, fetch_by_uid,
+    connect_imap,
+    fetch_recent, fetch_unread, fetch_by_uid, search_emails,
     count_unread, format_summary_html, format_full_html,
 )
 
@@ -32,7 +34,6 @@ dp = Dispatcher(storage=MemoryStorage())
 PAGE_SIZE = 5
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
-# кэш писем по telegram_id, живёт пока бот запущен
 inbox_cache: dict[int, list] = {}
 
 MAIN_KB = ReplyKeyboardMarkup(
@@ -124,8 +125,10 @@ def build_list_text(emails: list, page: int, mode: str) -> str:
         title = "📬 <b>Входящие</b>"
         if unread:
             title += f" · <b>{unread} непрочит.</b>"
-    else:
+    elif mode == "unread":
         title = "📩 <b>Непрочитанные</b>"
+    else:
+        title = f"🔍 <b>Поиск</b>"
 
     title += f"\n<i>Показано {start + 1}–{min(start + PAGE_SIZE, total)} из {total}</i>"
 
@@ -136,23 +139,24 @@ def build_list_text(emails: list, page: int, mode: str) -> str:
     return "\n".join(lines)
 
 
-async def show_list(target, telegram_id: int, mode: str, edit=False):
-    creds = get_creds(telegram_id)
-    if not creds:
-        msg = "Сначала подключи почту через /start."
-        await (target.edit_text(msg) if edit else target.answer(msg))
-        return
+async def show_list(target, telegram_id: int, mode: str, edit=False, emails=None):
+    if emails is None:
+        creds = get_creds(telegram_id)
+        if not creds:
+            msg = "Сначала подключи почту через /start."
+            await (target.edit_text(msg) if edit else target.answer(msg))
+            return
 
-    email_addr, password, imap_host = creds
-    if mode == "inbox":
-        emails = await asyncio.to_thread(fetch_recent, imap_host, email_addr, password, 20)
-    else:
-        emails = await asyncio.to_thread(fetch_unread, imap_host, email_addr, password)
+        email_addr, password, imap_host = creds
+        if mode == "inbox":
+            emails = await asyncio.to_thread(fetch_recent, imap_host, email_addr, password, 20)
+        elif mode == "unread":
+            emails = await asyncio.to_thread(fetch_unread, imap_host, email_addr, password)
 
     inbox_cache[telegram_id] = emails
 
     if not emails:
-        msg = "Входящих писем нет." if mode == "inbox" else "Непрочитанных писем нет. 🎉"
+        msg = "Входящих писем нет." if mode == "inbox" else "Ничего не найдено."
         await (target.edit_text(msg) if edit else target.answer(msg))
         return
 
@@ -241,8 +245,7 @@ async def got_password(message: Message, state: FSMContext):
     wait = await message.answer("⏳ Проверяю подключение...")
 
     try:
-        from imap_utils import _connect
-        await asyncio.to_thread(_connect, imap_host, email_addr, password)
+        await asyncio.to_thread(connect_imap, imap_host, email_addr, password)
     except Exception as e:
         await wait.edit_text(
             f"❌ Не удалось подключиться:\n<code>{e}</code>\n\n"
@@ -283,6 +286,25 @@ async def cmd_inbox(message: Message):
 async def cmd_unread(message: Message):
     wait = await message.answer("⏳ Загружаю непрочитанные...")
     await show_list(wait, message.from_user.id, "unread", edit=True)
+
+
+@dp.message(Command("search"))
+async def cmd_search(message: Message):
+    query = message.text.removeprefix("/search").strip()
+    if not query:
+        await message.answer("Использование: /search <текст>\n\nПример: /search расписание")
+        return
+
+    creds = get_creds(message.from_user.id)
+    if not creds:
+        await message.answer("Сначала подключи почту через /start.")
+        return
+
+    wait = await message.answer(f"🔍 Ищу «{html.escape(query)}»...")
+    email_addr, password, imap_host = creds
+    emails = await asyncio.to_thread(search_emails, imap_host, email_addr, password, query)
+
+    await show_list(wait, message.from_user.id, "search", edit=True, emails=emails)
 
 
 @dp.callback_query(PageCb.filter())
@@ -376,14 +398,42 @@ async def cmd_status(message: Message):
 
 
 @dp.message(Command("stop"))
-async def cmd_stop(message: Message, state: FSMContext):
-    await state.clear()
-    stop_worker(message.from_user.id)
-    deactivate_user(message.from_user.id)
+async def cmd_stop(message: Message):
+    user = get_user(message.from_user.id)
+    if not user or not user.active:
+        await message.answer("Почта не подключена.")
+        return
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="⏹ Да, остановить", callback_data="stop_confirmed"),
+        InlineKeyboardButton(text="❌ Отмена", callback_data="stop_cancelled"),
+    ]])
     await message.answer(
-        "⏹ Мониторинг остановлен. Используй /start чтобы подключиться снова.",
-        reply_markup=ReplyKeyboardRemove(),
+        f"Остановить мониторинг <b>{user.email}</b>?",
+        parse_mode="HTML",
+        reply_markup=kb,
     )
+
+
+@dp.callback_query(F.data == "stop_confirmed")
+async def do_stop(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    telegram_id = callback.from_user.id
+    stop_worker(telegram_id)
+    deactivate_user(telegram_id)
+    inbox_cache.pop(telegram_id, None)
+    await callback.message.edit_text(
+        "⏹ Мониторинг остановлен. Используй /start чтобы подключиться снова.",
+        reply_markup=None,
+    )
+    await callback.message.answer("Клавиатура скрыта.", reply_markup=ReplyKeyboardRemove())
+    await safe_answer(callback)
+
+
+@dp.callback_query(F.data == "stop_cancelled")
+async def cancel_stop(callback: CallbackQuery):
+    await callback.message.edit_text("Отменено.", reply_markup=None)
+    await safe_answer(callback)
 
 
 @dp.message(Command("delete"))
@@ -397,10 +447,11 @@ async def cmd_delete(message: Message):
 
 @dp.callback_query(F.data == "delete_confirmed")
 async def do_delete(callback: CallbackQuery):
-    stop_worker(callback.from_user.id)
-    deleted = delete_user(callback.from_user.id)
-    text = "🗑 Аккаунт удалён." if deleted else "Аккаунт не найден."
-    await callback.message.edit_text(text, reply_markup=None)
+    telegram_id = callback.from_user.id
+    stop_worker(telegram_id)
+    delete_user(telegram_id)
+    inbox_cache.pop(telegram_id, None)
+    await callback.message.edit_text("🗑 Аккаунт удалён.", reply_markup=None)
     await safe_answer(callback)
 
 
@@ -424,6 +475,7 @@ async def cmd_help(message: Message):
         "/start — подключить почту\n"
         "/inbox — последние 20 писем\n"
         "/unread — непрочитанные письма\n"
+        "/search &lt;текст&gt; — поиск по письмам\n"
         "/status — статус и кол-во непрочитанных\n"
         "/stop — остановить мониторинг\n"
         "/delete — удалить аккаунт из БД\n"
@@ -432,3 +484,5 @@ async def cmd_help(message: Message):
         parse_mode="HTML",
         reply_markup=MAIN_KB,
     )
+
+

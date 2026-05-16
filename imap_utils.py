@@ -152,7 +152,7 @@ def _extract_name(from_raw: str) -> str:
     return from_raw
 
 
-def _connect(imap_host: str, email_addr: str, password: str) -> imaplib.IMAP4_SSL:
+def connect_imap(imap_host: str, email_addr: str, password: str) -> imaplib.IMAP4_SSL:
     imap = imaplib.IMAP4_SSL(imap_host, IMAP_PORT)
     imap.login(email_addr, password)
     return imap
@@ -186,7 +186,7 @@ def _parse_summary(imap: imaplib.IMAP4_SSL, uid: bytes) -> EmailSummary | None:
 
 
 def fetch_recent(imap_host: str, email_addr: str, password: str, count: int = 20) -> list[EmailSummary]:
-    imap = _connect(imap_host, email_addr, password)
+    imap = connect_imap(imap_host, email_addr, password)
     try:
         imap.select("INBOX")
         status, data = imap.uid("search", None, "ALL")
@@ -200,7 +200,7 @@ def fetch_recent(imap_host: str, email_addr: str, password: str, count: int = 20
 
 
 def fetch_unread(imap_host: str, email_addr: str, password: str) -> list[EmailSummary]:
-    imap = _connect(imap_host, email_addr, password)
+    imap = connect_imap(imap_host, email_addr, password)
     try:
         imap.select("INBOX")
         status, data = imap.uid("search", None, "UNSEEN")
@@ -214,7 +214,7 @@ def fetch_unread(imap_host: str, email_addr: str, password: str) -> list[EmailSu
 
 
 def count_unread(imap_host: str, email_addr: str, password: str) -> int:
-    imap = _connect(imap_host, email_addr, password)
+    imap = connect_imap(imap_host, email_addr, password)
     try:
         imap.select("INBOX")
         status, data = imap.uid("search", None, "UNSEEN")
@@ -226,7 +226,7 @@ def count_unread(imap_host: str, email_addr: str, password: str) -> int:
 
 
 def fetch_by_uid(imap_host: str, email_addr: str, password: str, uid: str) -> EmailFull | None:
-    imap = _connect(imap_host, email_addr, password)
+    imap = connect_imap(imap_host, email_addr, password)
     try:
         imap.select("INBOX")
         status, data = imap.uid("fetch", uid.encode(), "(RFC822)")
@@ -248,6 +248,29 @@ def fetch_by_uid(imap_host: str, email_addr: str, password: str, uid: str) -> Em
             date=format_date(date_dt, date_raw),
             body=get_text_body(msg)[:3500],
         )
+    finally:
+        imap.logout()
+
+
+def search_emails(imap_host: str, email_addr: str, password: str, query: str) -> list[EmailSummary]:
+    imap = connect_imap(imap_host, email_addr, password)
+    try:
+        imap.select("INBOX")
+        try:
+            # Try UTF-8 search (works on Yandex, Mail.ru)
+            status, data = imap.uid("search", "CHARSET", "UTF-8",
+                                    "OR", f'SUBJECT "{query}"', f'FROM "{query}"')
+        except Exception:
+            try:
+                status, data = imap.uid("search", None, f'TEXT "{query}"')
+            except Exception:
+                return []
+
+        if status != "OK" or not data[0]:
+            return []
+
+        uids = list(reversed(data[0].split()[-30:]))
+        return [s for uid in uids if (s := _parse_summary(imap, uid))]
     finally:
         imap.logout()
 
