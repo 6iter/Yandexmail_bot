@@ -1,0 +1,4 @@
+aiogram==3.17.0
+sqlalchemy==2.0.36
+cryptography==43.0.3
+python-dotenv==1.0.1
